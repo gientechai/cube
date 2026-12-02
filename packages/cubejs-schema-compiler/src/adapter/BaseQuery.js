@@ -40,6 +40,7 @@ import { PreAggregations } from './PreAggregations';
 import { installQueryCapabilities } from './capabilities/install';
 import { promoteTimeDimensionDateRangeFromFilters } from './helpers/promoteTimeDimensionDateRangeFromFilters';
 import { formatWithClause, splitLeadingWithClause } from './helpers/sqlWithClause';
+import { isMeasureFilterNode } from './helpers/measureFilterPredicates';
 // Ensures capability method types merge into BaseQuery for dialect overrides.
 /// <reference path="./capabilities/queryCapabilities.d.ts" />
 
@@ -364,20 +365,8 @@ export class BaseQuery {
     // measureFilterToWhere(), so it must be applied as a row-level WHERE (and,
     // for semi-additive CTEs, pushed down into base_data) rather than as an
     // outer HAVING that references columns unavailable in the outer scope.
-    const isMeasureFilterGroup = (f) => {
-      if (!f || (f.operator !== 'and' && f.operator !== 'or') || !Array.isArray(f.values)) {
-        return false;
-      }
-      return f.values.length > 0 && f.values.every((leaf) => {
-        if (leaf && (leaf.operator === 'and' || leaf.operator === 'or')) {
-          return isMeasureFilterGroup(leaf);
-        }
-        return leaf && (leaf.operator === 'measure_filter' || leaf.operator === 'measureFilter');
-      });
-    };
     const isMeasureFilterBranch = (f) => f.dimensionGroup || f.dimension
-      || f.operator === 'measure_filter' || f.operator === 'measureFilter'
-      || isMeasureFilterGroup(f);
+      || isMeasureFilterNode(f);
     /** @type {(BaseFilter|BaseGroupFilter)[]} */
     this.filters = filters.filter(isMeasureFilterBranch).map(this.initFilter.bind(this));
     /** @type {(BaseFilter|BaseGroupFilter)[]} */
@@ -1422,6 +1411,14 @@ export class BaseQuery {
 
     const renderedWithQueries = withQueries.map(q => this.renderWithQuery(q));
 
+    // 分组查询下 multiplied 桶 keys 子查询的强制 join 根（main 桶首个 regular 指标所属 cube）：
+    // 保证 keys 行集（含未匹配外模型分组的 NULL 行）不随 members 顺序翻转；
+    // 非分组查询不传（keys 以 key cube 自身为根，行集 = key cube 按过滤圈定的全量行）。
+    const grouped = this.dimensionsForSelect().some((d) => d.aliasName && d.aliasName());
+    const keysRootCube = grouped && regularMeasures.length
+      ? regularMeasures[0].cube().name
+      : undefined;
+
     let toJoin;
     if (this.options.preAggregationQuery) {
       const allRegular = regularMeasures.concat(
@@ -1451,7 +1448,7 @@ export class BaseQuery {
             R.map(
               ([keyCubeName, measures]) => this.withCubeAliasPrefix(
                 `${keyCubeName}_key`,
-                () => this.aggregateSubQuery(keyCubeName, measures),
+                () => this.aggregateSubQuery(keyCubeName, measures, undefined, keysRootCube),
               )
             )
           )(allMultiplied)
@@ -1475,6 +1472,8 @@ export class BaseQuery {
                     () => this.aggregateSubQuery(
                       keyCubeName,
                       measures,
+                      undefined,
+                      keysRootCube,
                     )
                   )
               )
@@ -1504,10 +1503,14 @@ export class BaseQuery {
     // Move regular measures to multiplied ones if there are same
     // cubes to calculate. Most of the time it'll be much faster to
     // calculate as there will be only single scan per cube.
+    // 半累加（nonAdditiveDimension）指标不参与该合并：合并会把多端半累加指标折进
+    // keys+fact 桶，join 扇出的行无法用 CASE WHEN 边界去重（时期指标 AVG 也随扇出
+    // 行数加权），导致数值成倍偏大。半累加指标必须留在自身桶的半累加 CTE 路径。
     if (
       regularMeasures.length &&
       multipliedMeasures.length &&
-      !cumulativeMeasures.length
+      !cumulativeMeasures.length &&
+      !this.hasSemiAdditiveMeasures(regularMeasures.concat(multipliedMeasures))
     ) {
       const cubeNames = R.pipe(
         R.map(m => m.cube().name),
@@ -2910,16 +2913,49 @@ export class BaseQuery {
     // 度量，FROM 只需本分支成员/过滤实际引用的 cube。沿用整棵查询 join 树会把只服务其他
     // 分支的关联表带进普通聚合，在一对多基数（hasMany/belongsTo 声明与物理行数不符）下
     // 放大本分支度量（如主指标关联年度预算表后 sum 被扇出）。
+    // 半累加分支用剥离 measureFilter 后的 filters 收集分支 cube：measureFilter 只展开为
+    // 行级 WHERE（各桶 baseWhere 自行应用），其引用的他表成员不应阻止 join 裁剪，否则
+    // 跨模型时点查询会重新把一端表 join 进多端半累加桶，MAX/MIN 边界随扇出行翻倍。
+    const branchFilters = hasSemiAdditive
+      ? filters.filter((f) => !isMeasureFilterNode(f))
+      : filters;
+    let branchJoinTree = this.branchJoin(measures.concat(semiAdditiveMeasuresForCte), branchFilters);
+    // join 裁剪生效后，本分支 WHERE 只保留能在分支 join 树内求值的过滤器；
+    // 跨表 measureFilter（OR 各分支分属不同模型）由拥有对应表的其它桶应用，
+    // join 键对齐时语义等价（如 org_id 相同则两桶各取自身分支过滤）。
+    let evaluableFilters = hasSemiAdditive
+      ? this.filterEvaluableInJoinTree(filters, branchJoinTree)
+      : filters;
+    if (evaluableFilters === null) {
+      // 存在无法安全按树裁剪的过滤器（如 segment 等特殊成员引用了裁剪掉的 cube）：
+      // 放弃裁剪，退回整棵查询 join 树 + 全量过滤器（等价于裁剪机制之前的行为）。
+      branchJoinTree = this.join || branchJoinTree;
+      evaluableFilters = filters;
+    }
     const baseQuery = this.rewriteInlineWhere(() => this.joinQuery(
-      this.branchJoin(measures.concat(semiAdditiveMeasuresForCte)),
+      branchJoinTree,
       subQueryDimensions
     ), inlineWhereConditions);
 
     // 如果有半累加指标，构建未聚合的内部查询
     if (hasSemiAdditive) {
+      // 分组键含外模型维度（semi 指标所属 cube 之外）且该 cube 唯一时，
+      // 经 DISTINCT keys 子查询取分组键（与 multiplied 桶同机制）：
+      // 直接把外模型表 JOIN 进 base_data 会随其多行（如同年度多条指标行）扇出，
+      // 半累加 SUM 按 CASE WHEN 边界取值后随扇出行数翻倍。
+      const semiCubes = new Set(semiAdditiveMeasuresForCte.map((m) => m.cube().name));
+      if (semiCubes.size === 1) {
+        const [semiCubeName] = semiCubes;
+        const foreignGroupingDims = this.dimensionsForSelect().filter(
+          (d) => d.cube && d.aliasName && d.aliasName() && !semiCubes.has(d.cube().name)
+        );
+        if (foreignGroupingDims.length > 0 && this.primaryKeyNames(semiCubeName).length) {
+          return this.semiAdditiveMeasuresViaKeys(semiCubeName, measures, filters);
+        }
+      }
       return this.buildSemiAdditiveMeasuresQuery(
         measures,
-        filters,
+        evaluableFilters,
         baseQuery,
         { inlineWhereConditions },
       );
@@ -2928,10 +2964,141 @@ export class BaseQuery {
     // 原来的逻辑
     const selectClause = `SELECT ${this.selectAllDimensionsAndMeasures(measures)}`;
     const fromClause = `FROM ${baseQuery}`;
-    const whereClause = this.baseWhere(filters.concat(inlineWhereConditions));
+    const whereClause = this.baseWhere(evaluableFilters.concat(inlineWhereConditions));
     const groupByClause = !this.safeEvaluateSymbolContext().ungrouped && this.groupByClause() || '';
 
     return `${selectClause} ${fromClause} ${whereClause}${groupByClause}`;
+  }
+
+  /**
+   * 依据 join 树裁剪本分支不可求值的过滤器（跨模型 measureFilter 场景）。
+   *
+   * 仅处理 measureFilter 节点：其叶子只展开目标 measure 自身的 filters（行级 WHERE）。
+   * 当 OR/AND 组中某叶子引用的 cube 不在本分支 join 树内时，该叶子交给拥有对应表的
+   * 其它桶应用；剩余叶子构成合法子树时返回裁剪后的过滤器。
+   *
+   * 以下情形返回 null，表示无法安全裁剪，调用方应退回整棵 join 树 + 全量过滤器：
+   * - 非 measureFilter 的普通过滤器/segment 引用了不在树内的 cube；
+   * - 过滤器成员（如 segment 路径）无法解析出所属 cube。
+   *
+   * @protected
+   * @param {Array<BaseFilter>} filters
+   * @param {import('../compiler/JoinGraph').FinishedJoinTree} joinTree
+   * @returns {Array<BaseFilter>|null} 可在本分支应用的过滤器；null 表示不可安全裁剪
+   */
+  filterEvaluableInJoinTree(filters, joinTree) {
+    const cubeNamesInTree = new Set(
+      (joinTree
+        ? [joinTree.root].concat(
+          (joinTree.joins || []).flatMap((j) => [j.from, j.to, j.originalFrom, j.originalTo])
+        )
+        : this.collectCubeNames()
+      ).filter(Boolean)
+    );
+    if (!cubeNamesInTree.size) {
+      return filters;
+    }
+
+    const leafCubes = (leaf) => {
+      // measure/dimension 之外还要覆盖 segment：其 cube 同样可能在裁剪中被移除
+      const memberPath = leaf.measure || leaf.dimension || leaf.segment;
+      if (!memberPath) {
+        return [];
+      }
+      try {
+        const cubeName = this.cubeEvaluator.cubeNameFromPath(memberPath);
+        return cubeName ? [cubeName] : [];
+      } catch (e) {
+        return [];
+      }
+    };
+    const cubesInTree = (leaf) => {
+      const cubes = leafCubes(leaf);
+      // 无法定位所属 cube 的叶子（无 measure/dimension/segment 的特殊成员）：视为在树内保留，
+      // 交由后续 null 回退兜底，避免把 segment 等合法过滤器误判为越层。
+      return cubes.length === 0 || cubes.every((c) => cubeNamesInTree.has(c));
+    };
+
+    const prune = (node) => {
+      if (!node) {
+        return null;
+      }
+      if ((node.operator === 'and' || node.operator === 'or') && Array.isArray(node.values)) {
+        const kept = node.values.map(prune).filter(Boolean);
+        if (!kept.length) {
+          return null;
+        }
+        if (kept.length === node.values.length) {
+          return node;
+        }
+        if (kept.length === 1) {
+          return kept[0];
+        }
+        // 保留原型（BaseGroupFilter 实例的 filterToWhere/conditionSql 等方法）：
+        // 展开成裸对象会让 baseWhere 调用 filterToWhere 时 TypeError。
+        const partial = Object.create(Object.getPrototypeOf(node));
+        return Object.assign(partial, node, { values: kept });
+      }
+      return cubesInTree(node) ? node : null;
+    };
+
+    const result = [];
+    // eslint-disable-next-line no-restricted-syntax
+    for (const f of filters) {
+      const pruned = prune(f);
+      // 非 measureFilter 形态的过滤器被裁剪（引用了不在树内的 cube）：本分支不可安全应用
+      if (pruned == null && !isMeasureFilterNode(f)) {
+        return null;
+      }
+      if (pruned != null) {
+        result.push(pruned);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 半累加 main 桶的 keys 形态：分组键经 DISTINCT keys 子查询获取，
+   * base_data 为 keys LEFT JOIN semi 指标所属表（与 aggregateSubQuery 同机制）。
+   * 外模型分组维度不再直接 JOIN 进 base_data，避免外模型多行扇出翻倍。
+   *
+   * @protected
+   * @param {string} semiCubeName 半累加指标所属 cube
+   * @param {Array<BaseMeasure>} measures
+   * @param {Array<BaseFilter>} filters
+   * @returns {string}
+   */
+  semiAdditiveMeasuresViaKeys(semiCubeName, measures, filters) {
+    const primaryKeyDimensions = this.primaryKeyNames(semiCubeName).map((k) => this.newDimension(k));
+    const [keyCubeSql, keyCubeAlias, keyCubeInlineLeftJoinConditions] = this.rewriteInlineCubeSql(semiCubeName);
+    const keysAlias = this.escapeColumnName(QueryAlias.AGG_SUB_QUERY_KEYS);
+
+    const primaryKeyJoinConditions = primaryKeyDimensions.map((pkd) => (
+      `${keysAlias}.${pkd.aliasName()} = ${this.dimensionSql(pkd)}`
+    )).join(' AND ');
+
+    const joinSql = this.joinSql([
+      {
+        sql: `(${this.keysQuery(primaryKeyDimensions, filters)})`,
+        alias: keysAlias,
+      },
+      {
+        sql: keyCubeSql,
+        alias: keyCubeAlias,
+        on: `${primaryKeyJoinConditions
+        }${keyCubeInlineLeftJoinConditions ? ` AND (${keyCubeInlineLeftJoinConditions})` : ''}`,
+      },
+    ]);
+
+    return this.buildSemiAdditiveMeasuresQuery(
+      measures,
+      filters,
+      joinSql,
+      {
+        skipBaseWhere: true,
+        dimensionSourceAlias: keysAlias,
+      },
+    );
   }
 
   /**
@@ -2943,14 +3110,14 @@ export class BaseQuery {
    * @param {Array<BaseMeasure>} measures 本分支聚合的度量
    * @returns {import('../compiler/JoinGraph').FinishedJoinTree}
    */
-  branchJoin(measures) {
+  branchJoin(measures, filters) {
     const queryJoin = this.join;
     if (!queryJoin || !queryJoin.joins || !queryJoin.joins.length) {
       return queryJoin;
     }
     try {
       const branchCubes = R.uniq(this.collectFrom(
-        this.dimensionsForSelect().concat(measures).concat(this.allFilters),
+        this.dimensionsForSelect().concat(measures).concat(filters || this.allFilters),
         this.collectCubeNamesFor.bind(this),
         'collectCubeNamesFor'
       ));
@@ -2969,9 +3136,11 @@ export class BaseQuery {
    * @param {string} keyCubeName
    * @param {Array<BaseMeasure>} measures
    * @param {Array<BaseFilter>} filters
+   * @param {string} [keysRootCube] 分组查询时 keys 子查询的强制 join 根（main 桶 cube），
+   *        保证 keys 行集（含未匹配外模型的 NULL 组）不随 measures 顺序翻转
    * @returns {string}
    */
-  aggregateSubQuery(keyCubeName, measures, filters) {
+  aggregateSubQuery(keyCubeName, measures, filters, keysRootCube) {
     filters = filters || this.allFilters;
     const primaryKeyDimensions = this.primaryKeyNames(keyCubeName).map((k) => this.newDimension(k));
     const shouldBuildJoinForMeasureSelect = this.checkShouldBuildJoinForMeasureSelect(measures, keyCubeName);
@@ -3026,7 +3195,7 @@ export class BaseQuery {
     const keysAlias = this.escapeColumnName(QueryAlias.AGG_SUB_QUERY_KEYS);
     const joinSql = this.joinSql([
       {
-        sql: `(${this.keysQuery(primaryKeyDimensions, filters)})`,
+        sql: `(${this.keysQuery(primaryKeyDimensions, filters, { rootCube: keysRootCube })})`,
         alias: keysAlias,
       },
       {
@@ -3123,10 +3292,10 @@ export class BaseQuery {
     );
   }
 
-  keysQuery(primaryKeyDimensions, filters) {
+  keysQuery(primaryKeyDimensions, filters, options = {}) {
     const inlineWhereConditions = [];
     const query = this.rewriteInlineWhere(() => this.joinQuery(
-      this.join,
+      this.keysJoinTree(primaryKeyDimensions, options.rootCube),
       this.collectFrom(
         this.keyDimensions(primaryKeyDimensions),
         this.collectSubQueryDimensionsFor.bind(this),
@@ -3135,6 +3304,46 @@ export class BaseQuery {
     ), inlineWhereConditions);
     return `SELECT DISTINCT ${this.keysSelect(primaryKeyDimensions)} FROM ${query
     } ${this.baseWhere(filters.concat(inlineWhereConditions))}`;
+  }
+
+  /**
+   * keys 子查询的 join 树：强制以指定 cube 为根。
+   * 整棵查询 join 树的根由 buildJoin 按「join 数最少、平局取先出现」决定，
+   * 候选顺序跟随 members（measures/dimensions）顺序 —— 这会让 keys 的驱动表
+   * 及 DISTINCT 后的 keys 行集随 measures 顺序翻转（loan LEFT JOIN budget 只保留
+   * 有台账的预算行，budget LEFT JOIN loan 保留全部预算行，总计静默漂移）。
+   * keys 的语义必须与顺序无关：
+   * - 非分组查询：以 key cube 为根（key cube 自身按过滤条件圈定的行集）；
+   * - 分组查询：以 main 桶 cube 为根（分组值来自主表侧，未匹配外模型的 NULL 组
+   *   经 LEFT JOIN 保留，避免跨桶内连接丢弃 null 分组）。
+   *
+   * @protected
+   * @param {Array<BaseDimension>} primaryKeyDimensions key cube 的主键维度
+   * @param {string} [rootCube] 强制作为 join 根的 cube（分组查询传 main 桶 cube）
+   * @returns {import('../compiler/JoinGraph').FinishedJoinTree|null}
+   */
+  keysJoinTree(primaryKeyDimensions, rootCube) {
+    if (!this.join || !this.joinGraph) {
+      return this.join;
+    }
+    try {
+      const keyCubes = R.uniq(
+        (primaryKeyDimensions || [])
+          .map((d) => (d.cube && d.cube().name))
+          .filter(Boolean)
+      );
+      if (!keyCubes.length) {
+        return this.join;
+      }
+      const root = rootCube && keyCubes.indexOf(rootCube) === -1 ? rootCube : keyCubes[0];
+      const restCubes = this.collectCubeNames().filter((c) => c !== root);
+      const tree = this.joinGraph.buildJoinTreeForRoot
+        ? this.joinGraph.buildJoinTreeForRoot(root, restCubes)
+        : this.joinGraph.buildJoin([root].concat(restCubes));
+      return tree || this.join;
+    } catch (e) {
+      return this.join;
+    }
   }
 
   keysSelect(primaryKeyDimensions) {

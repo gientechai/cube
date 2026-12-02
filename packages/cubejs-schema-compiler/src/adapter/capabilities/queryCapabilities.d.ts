@@ -84,6 +84,7 @@ declare module '../BaseQuery' {
     queryReferencesSemiAdditiveMeasures(...args: any[]): any;
     rawMeasureSql(...args: any[]): any;
     renderPeriodAverageSemiAdditiveMeasureSql(...args: any[]): any;
+    resolveSemiAdditiveOrderingDimensionPath(...args: any[]): any;
     rewriteSemiAdditiveOuterMeasureSql(...args: any[]): any;
     semiAdditiveAggregateFilter(...args: any[]): any;
     semiAdditiveBaseColumnAliases(...args: any[]): any;
@@ -91,6 +92,8 @@ declare module '../BaseQuery' {
     semiAdditiveDimensionProjectionKey(...args: any[]): any;
     semiAdditiveMeasureRawSql(...args: any[]): any;
     semiAdditiveNullSafeEqual(...args: any[]): any;
+    semiAdditiveNonSemiMeasureAggSql(...args: any[]): any;
+    semiAdditiveNonSemiMeasureBaseColumn(...args: any[]): any;
     semiAdditiveOrderingColumnSql(...args: any[]): any;
     semiAdditiveOuterSqlReferencesMainCubeAlias(...args: any[]): any;
     semiAdditivePreferSubqueriesOverWith(...args: any[]): any;

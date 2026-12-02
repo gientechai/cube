@@ -9,12 +9,38 @@
 import R from 'ramda';
 
 import { UserError } from '../../compiler/UserError';
+import {
+  flattenNonMeasureFilterLeaves,
+} from '../helpers/measureFilterPredicates';
+
+/**
+ * 非时点成员可被 `_measure_base` 投影 + 聚合层直渲的聚合类型白名单。
+ * 类型处理与 BaseMeasure.semiAdditiveMeasureSql 保持一致；
+ * 白名单之外的类型（runningTotal、number 等）走原渲染路径。
+ */
+const NON_SEMI_AGG_TYPES = new Set(['sum', 'avg', 'min', 'max', 'count', 'count_distinct', 'countDistinct']);
 
 /**
  * Process-wide counter so multi-stage newSubQuery() instances still get
  * distinct CTE names when BaseQuery hoists them into one flat WITH list.
  */
 let semiAdditiveCteSeqGlobal = 0;
+
+/**
+ * 判断 ordering 维度集合中是否包含指定键（支持 Set 与 Array）。
+ *
+ * @param {Set<string>|string[]} timeDimensionsForOrdering
+ * @param {string} key
+ * @returns {boolean}
+ */
+function hasOrderingDimensionKey(timeDimensionsForOrdering, key) {
+  if (!timeDimensionsForOrdering || !key) {
+    return false;
+  }
+  return typeof timeDimensionsForOrdering.has === 'function'
+    ? timeDimensionsForOrdering.has(key)
+    : timeDimensionsForOrdering.includes(key);
+}
 
 export const SemiAdditiveCapability = {
   /**
@@ -69,7 +95,10 @@ export const SemiAdditiveCapability = {
   },
 
   semiAdditiveOuterSqlReferencesMainCubeAlias(sql) {
-    return typeof sql === 'string' && /\bmain__\w+/i.test(sql);
+    // CTE 化聚合层（matched_data / windowed_data）的合法引用只有投影列别名；
+    // 出现 base 表别名（main 桶的 main__、keys+fact 桶的 *_key__）即越层引用，
+    // 在 PG 上表现为「丢失FROM子句项」。统一在此拦下，宁可报错不生成非法 SQL。
+    return typeof sql === 'string' && (/\bmain__\w+/i.test(sql) || /\w+_key__\w+/i.test(sql));
   },
 
   directSemiAdditiveMeasurePathsInQuery(measures = this.measures) {
@@ -161,6 +190,8 @@ export const SemiAdditiveCapability = {
 
   /**
    * 收集查询指标及其计算表达式递归引用到的半累加指标。
+   * 过滤掉行级 `measureFilter`（及其 and/or 组合），避免跨模型拆桶时将他表时点指标
+   * 误拉进当前桶的半累加 CTE（引发 `丢失FROM子句项` 或 ordering 列缺失）。
    *
    * @param {BaseMeasure[]} measures
    * @param {Array<BaseFilter>} filters
@@ -171,10 +202,11 @@ export const SemiAdditiveCapability = {
       .map(m => m.expressionPath && m.expressionPath())
       .filter(Boolean);
 
+    const nonMeasureFilters = flattenNonMeasureFilterLeaves(filters || []);
     let referencedMemberPaths = [];
     try {
       referencedMemberPaths = this.collectFrom(
-        (measures || []).concat(filters || []),
+        (measures || []).concat(nonMeasureFilters),
         this.collectMemberNamesFor.bind(this),
         'collectMemberNamesFor',
       );
@@ -193,6 +225,25 @@ export const SemiAdditiveCapability = {
       })
       .filter(m => m && m.isSemiAdditive && m.isSemiAdditive())
       .filter(m => this.shouldUseSemiAdditiveAggregationForMeasurePath(m.expressionPath()));
+  },
+
+  /**
+   * 将半累加指标的 nonAdditiveDimension.name 规范化为全限定维度路径（`cube.dim`）。
+   * 若已包含 cube 前缀则原样保留，否则补上该指标自身所属 cube。
+   *
+   * @param {BaseMeasure} measure
+   * @param {{ name?: string }} config
+   * @returns {string|null}
+   */
+  resolveSemiAdditiveOrderingDimensionPath(measure, config) {
+    if (!config || !config.name) {
+      return null;
+    }
+    if (config.name.includes('.')) {
+      return config.name;
+    }
+    const cubeName = measure && measure.cube && measure.cube().name;
+    return cubeName ? `${cubeName}.${config.name}` : null;
   },
 
   /**
@@ -352,54 +403,38 @@ export const SemiAdditiveCapability = {
       );
     });
 
+    // 按每个半累加指标各自的 cube 解析全限定 ordering 维度路径，避免跨模型同桶时
+    // 全部挂在第一个指标所属 cube 下导致找不到异名列或漏投影同名列。
     const timeDimensionsForOrdering = new Set();
 
-    semiAdditiveMeasuresForCte.forEach(measure => {
-      const config = measure.nonAdditiveConfig;
-      if (config && config.name) {
-        timeDimensionsForOrdering.add(config.name);
+    semiAdditiveMeasuresForCte.forEach((measure) => {
+      const dimensionPath = this.resolveSemiAdditiveOrderingDimensionPath(
+        measure,
+        measure.nonAdditiveConfig,
+      );
+      if (dimensionPath) {
+        timeDimensionsForOrdering.add(dimensionPath);
       }
     });
 
-    if (semiAdditiveMeasuresForCte.length > 0) {
-      const contextMeasure = semiAdditiveMeasuresForCte[0];
-      timeDimensionsForOrdering.forEach(dimensionName => {
-        const cubeName = contextMeasure.cube().name;
-        const dimensionPath = dimensionName.includes('.') ? dimensionName : `${cubeName}.${dimensionName}`;
-        const dimension = this.newDimension(dimensionPath);
-        // Layer B: ordering 用裸列（不做 CONVERT_TZ），MAX/MIN 比较更便宜且语义与同偏移 TZ 一致
-        const orderingSql = this.semiAdditiveOrderingColumnSql(dimension);
-        const unescapedAlias = dimension.unescapedAliasName();
-        const columnAlias = `_${unescapedAlias}_for_ordering`;
-        unaggregatedColumns.push(`${orderingSql} as ${this.escapeColumnName(columnAlias)}`);
-      });
-    }
+    timeDimensionsForOrdering.forEach((dimensionPath) => {
+      const dimension = this.newDimension(dimensionPath);
+      // Layer B: ordering 用裸列（不做 CONVERT_TZ），MAX/MIN 比较更便宜且语义与同偏移 TZ 一致
+      const orderingSql = this.semiAdditiveOrderingColumnSql(dimension);
+      const unescapedAlias = dimension.unescapedAliasName();
+      const columnAlias = `_${unescapedAlias}_for_ordering`;
+      unaggregatedColumns.push(`${orderingSql} as ${this.escapeColumnName(columnAlias)}`);
+    });
 
-    measures.filter((m) => {
-      if (m.isSemiAdditive && m.isSemiAdditive()) {
-        return false;
-      }
-      if (this.isPeriodAverageMeasure(m)) {
-        return false;
-      }
-      return true;
-    }).forEach((measure) => {
-      const def = measure.measureDefinition();
-      const baseSql = def && def.sql;
-      if (baseSql == null || baseSql === '') {
+    measures.forEach((measure) => {
+      const baseCol = this.semiAdditiveNonSemiMeasureBaseColumn(measure);
+      if (!baseCol) {
         return;
       }
-      const evaluatedBase = this.evaluateSql(measure.cube().name, baseSql);
-      if (evaluatedBase == null) {
-        return;
-      }
-      const rawStr = String(evaluatedBase).trim();
-      if (!/^[_a-zA-Z][_a-zA-Z0-9]*$/.test(rawStr)) {
-        return;
-      }
-      const prefixed = `${this.cubeAlias(measure.cube().name)}.${rawStr}`;
-      const colAlias = `_${measure.unescapedAliasName()}_measure_base`;
-      unaggregatedColumns.push(`${prefixed} as ${this.escapeColumnName(colAlias)}`);
+      // base_data 投影层完成 schema filters（rawMeasureSql 内展开为 CASE WHEN），
+      // 聚合层直接聚合投影列 —— 见 semiAdditiveNonSemiMeasureBaseColumn。
+      const baseWithFilters = this.rawMeasureSql(measure);
+      unaggregatedColumns.push(`${baseWithFilters} as ${this.escapeColumnName(baseCol)}`);
     });
 
     const whereClause = skipBaseWhere
@@ -475,7 +510,39 @@ export const SemiAdditiveCapability = {
   },
 
   /**
-   * 生成半累加 CTE base_data 中的原始 measure 列 SQL。
+   * 桶内非时点成员的半可加 CTE 投影约定：
+   * base_data 投影 `_measure_base`（经 rawMeasureSql，schema filters 以 CASE WHEN 完成），
+   * 聚合层直接聚合该列。否则非时点成员的 filter 谓词留在 CTE 化聚合层，引用
+   * keys+fact 内层别名 → 「丢失FROM子句项」。
+   *
+   * @param {BaseMeasure} measure 非时点成员
+   * @returns {string|null} 投影列别名（未转义）；成员不可投影（sql 非简单列）时返回 null
+   */
+  semiAdditiveNonSemiMeasureBaseColumn(measure) {
+    if (!measure || (measure.isSemiAdditive && measure.isSemiAdditive())) {
+      return null;
+    }
+    if (this.isPeriodAverageMeasure(measure)) {
+      return null;
+    }
+    const def = measure.measureDefinition();
+    const baseSql = def && def.sql;
+    if (baseSql == null || baseSql === '') {
+      return null;
+    }
+    const evaluatedBase = this.evaluateSql(measure.cube().name, baseSql);
+    if (evaluatedBase == null) {
+      return null;
+    }
+    const rawStr = String(evaluatedBase).trim();
+    if (!/^[_a-zA-Z][_a-zA-Z0-9]*$/.test(rawStr)) {
+      return null;
+    }
+    return `_${measure.unescapedAliasName()}_measure_base`;
+  },
+
+  /**
+   * 生成半可加 CTE base_data 中的原始 measure 列 SQL。
    *
    * 不能走完整的 evaluateSymbolSql(..., 'measure')，否则像 `balance * 2` 会被误判为成员引用，
    * 且会提前套上聚合。这里只 evaluate 原始 sql 并应用 schema filters（与普通 measure 一致）。
@@ -612,6 +679,42 @@ export const SemiAdditiveCapability = {
    * @param {unknown[]} dimensionsForSemiAdditiveRemap
    * @returns {{ dimensionColumns: string[], selectColumns: string, groupByClause: string }}
    */
+  /**
+   * 非时点成员在半可加 CTE 聚合层上的聚合表达式：直接聚合 base_data 投影列
+   * `_measure_base`（schema filters 已在投影层以 CASE WHEN 完成）。
+   * 类型处理与 BaseMeasure.semiAdditiveMeasureSql 一致（countDistinct 方言化、SUM/COUNT 包 COALESCE）。
+   *
+   * @param {BaseMeasure} measure
+   * @param {string} baseCol 未转义的投影列别名
+   * @returns {string}
+   */
+  semiAdditiveNonSemiMeasureAggSql(measure, baseCol) {
+    const def = measure.measureDefinition();
+    const measureType = def.type;
+    const escapedCol = this.escapeColumnName(baseCol);
+    let expr;
+    if (measureType === 'count_distinct' || measureType === 'countDistinct') {
+      expr = this.renderSqlMeasure(
+        measure.measure.split('.').pop() || measure.measure,
+        escapedCol,
+        { ...def, type: 'countDistinct' },
+        measure.cube().name,
+        null,
+        [],
+      );
+    } else {
+      expr = `${String(measureType).toUpperCase()}(${escapedCol})`;
+    }
+    if (
+      ['SUM', 'COUNT'].includes(String(measureType).toUpperCase())
+      || measureType === 'count_distinct'
+      || measureType === 'countDistinct'
+    ) {
+      expr = `COALESCE(${expr}, 0)`;
+    }
+    return expr;
+  },
+
   buildSemiAdditiveOuterSelect(measures, semiAdditiveMeasures, dimensionsForSemiAdditiveRemap) {
     const renderedRefFromDims = R.fromPairs(
       (dimensionsForSemiAdditiveRemap || [])
@@ -644,6 +747,13 @@ export const SemiAdditiveCapability = {
         if (rendered) {
           return rendered;
         }
+      }
+      // 桶内非时点成员：schema filters 已在 base_data 的 _measure_base 投影层完成，
+      // 聚合层直接聚合投影列。不走 measureSql 渲染 —— 否则 filter 谓词引用
+      // keys+fact 内层别名（*__key__*）在 CTE 化聚合层报「丢失FROM子句项」。
+      const baseCol = this.semiAdditiveNonSemiMeasureBaseColumn(m);
+      if (baseCol && NON_SEMI_AGG_TYPES.has(String(m.measureDefinition().type))) {
+        return `${this.semiAdditiveNonSemiMeasureAggSql(m, baseCol)} as ${m.aliasName()}`;
       }
       const sql = this.evaluateSymbolSqlWithContext(
         () => m.measureSql(),
@@ -696,17 +806,21 @@ export const SemiAdditiveCapability = {
   collectSemiAdditivePartitionClauses(measure, config, timeDimensionsForOrdering = []) {
     const clauses = [];
     const cubeName = measure.cube().name;
-    const dimensionPath = config.name.includes('.') ? config.name : `${cubeName}.${config.name}`;
+    const dimensionPath = this.resolveSemiAdditiveOrderingDimensionPath(measure, config);
+    if (!dimensionPath) {
+      return clauses;
+    }
 
     const queryTimeDimensions = this.timeDimensions || [];
 
-    const matchingTimeDims = queryTimeDimensions.filter(td => {
+    // 1. 优先精确匹配本指标自身的 ordering 时间维度（同 cube 且同路径）
+    const exactMatchingTimeDims = queryTimeDimensions.filter((td) => {
       const tdPath = td.dimension || `${td.cube ? td.cube().name : cubeName}.${td.name}`;
-      return tdPath === dimensionPath || tdPath.endsWith(`.${config.name}`);
+      return tdPath === dimensionPath;
     });
 
     let finestGranularity = null;
-    matchingTimeDims.forEach((td) => {
+    exactMatchingTimeDims.forEach((td) => {
       if (td.granularity) {
         finestGranularity = finestGranularity
           ? this.minGranularity(finestGranularity, td.granularity)
@@ -722,6 +836,48 @@ export const SemiAdditiveCapability = {
 
       const timeGroupedSql = this.timeGroupedColumn(finestGranularity, escapedColumnAlias);
       clauses.push(timeGroupedSql);
+    } else {
+      // 2. 跨模型（或异名时间列）按时间粒度分组：
+      //    按 base_data 已投影的查询时间分组列别名（每个独立时间维取最细粒度集合）分区。
+      //    - 解决异名时间列无法匹配 granularity 而退化为全局 MAX/MIN 的问题；
+      //    - 避免粗粒度 join（如 org_id + stat_year）下对被关联表自身时间列做 date_trunc，
+      //      导致被关联表多月月末值在按主表月份 GROUP BY 时被叠加翻倍。
+      const groupedQueryTimeDims = queryTimeDimensions.filter(
+        (td) => td.granularity && td.aliasName && td.aliasName()
+      );
+      if (groupedQueryTimeDims.length > 0) {
+        const isCoarserThan = (granA, granB) => {
+          if (!granA || !granB || granA === granB) {
+            return false;
+          }
+          const hierarchy = this.granularityParentHierarchy && this.granularityParentHierarchy(granA);
+          return Array.isArray(hierarchy) && hierarchy.includes(granB);
+        };
+
+        const byDimPath = new Map();
+        groupedQueryTimeDims.forEach((td) => {
+          const tdPath = td.dimension || (td.expressionPath && td.expressionPath()) || td.aliasName();
+          if (!byDimPath.has(tdPath)) {
+            byDimPath.set(tdPath, []);
+          }
+          byDimPath.get(tdPath).push(td);
+        });
+
+        const pushedAliases = new Set();
+        byDimPath.forEach((tds) => {
+          // 仅保留不被同一时间维度上更细粒度覆盖的粒度（如 year+month 留 month；week+month 均留）
+          const minimalTds = tds.filter(
+            (td) => !tds.some((other) => other !== td && isCoarserThan(td.granularity, other.granularity))
+          );
+          minimalTds.forEach((td) => {
+            const alias = td.aliasName();
+            if (alias && !pushedAliases.has(alias)) {
+              pushedAliases.add(alias);
+              clauses.push(alias);
+            }
+          });
+        });
+      }
     }
 
     if (config.windowGroupings) {
@@ -1070,18 +1226,20 @@ SELECT ${selectColumns} FROM ${cteNames.windowed}${groupByClause}`;
    * @returns {string} ORDER BY 子句（如 "ORDER BY ds ASC" 或 "ORDER BY ds DESC"）
    */
   buildSemiAdditiveOrderBy(measure, config, timeDimensionsForOrdering = []) {
-    // 检查是否在时间维度列表中（支持 Set 和 Array）
-    const hasDimension = typeof timeDimensionsForOrdering.has === 'function'
-      ? timeDimensionsForOrdering.has(config.name)
-      : timeDimensionsForOrdering.includes(config.name);
+    const dimensionPath = this.resolveSemiAdditiveOrderingDimensionPath(measure, config);
+    if (!dimensionPath) {
+      return '';
+    }
+
+    // 同时兼容全限定路径（cube.dim）与裸名（如 BaseMeasure.ts 传入 [config.name]）
+    const hasDimension = hasOrderingDimensionKey(timeDimensionsForOrdering, dimensionPath)
+      || hasOrderingDimensionKey(timeDimensionsForOrdering, config.name);
 
     if (!hasDimension) {
       return ''; // 如果没有对应的时间维度列，不添加 ORDER BY
     }
 
     // 使用 CTE 中的列别名（格式：_dimensionAlias_for_ordering）
-    const cubeName = measure.cube().name;
-    const dimensionPath = config.name.includes('.') ? config.name : `${cubeName}.${config.name}`;
     const dimension = this.newDimension(dimensionPath);
     // 获取不带引号的别名
     const unescapedAlias = dimension.unescapedAliasName();
@@ -1106,22 +1264,24 @@ SELECT ${selectColumns} FROM ${cteNames.windowed}${groupByClause}`;
    *
    * @param {BaseMeasure} measure
    * @param {NonAdditiveDimensionConfig} config
-   * @param {string[]} timeDimensionsForOrdering - 用于 ORDER BY 的时间维度名称列表
+   * @param {string[]|Set<string>} timeDimensionsForOrdering - 用于 ORDER BY 的时间维度路径/名称列表
    * @returns {string | null} 时间维度列名（带转义）
    */
   getSemiAdditiveTimeDimensionColumn(measure, config, timeDimensionsForOrdering = []) {
-    // 检查是否在时间维度列表中（支持 Set 和 Array）
-    const hasDimension = typeof timeDimensionsForOrdering.has === 'function'
-      ? timeDimensionsForOrdering.has(config.name)
-      : timeDimensionsForOrdering.includes(config.name);
+    const dimensionPath = this.resolveSemiAdditiveOrderingDimensionPath(measure, config);
+    if (!dimensionPath) {
+      return null;
+    }
+
+    // 同时兼容全限定路径（cube.dim）与裸名（如 BaseMeasure.ts 传入 [config.name]）
+    const hasDimension = hasOrderingDimensionKey(timeDimensionsForOrdering, dimensionPath)
+      || hasOrderingDimensionKey(timeDimensionsForOrdering, config.name);
 
     if (!hasDimension) {
       return null;
     }
 
     // 使用 CTE 中的列别名（格式：_dimensionAlias_for_ordering）
-    const cubeName = measure.cube().name;
-    const dimensionPath = config.name.includes('.') ? config.name : `${cubeName}.${config.name}`;
     const dimension = this.newDimension(dimensionPath);
     const unescapedAlias = dimension.unescapedAliasName();
     const columnAlias = this.escapeColumnName(`_${unescapedAlias}_for_ordering`);
