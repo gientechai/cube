@@ -1,5 +1,6 @@
 /* eslint-disable no-restricted-syntax */
 import { DmQuery } from '../../src/adapter/DmQuery';
+import { GBaseQuery } from '../../src/adapter/GBaseQuery';
 import { MysqlQuery } from '../../src/adapter/MysqlQuery';
 import { PostgresQuery } from '../../src/adapter/PostgresQuery';
 import { prepareJsCompiler } from './PrepareCompiler';
@@ -685,6 +686,55 @@ describe('semi-additive cross-model support', () => {
       // multiplied 桶 keys 以 main 桶 cube（loan_ledger）为根（NULL 分组行保留）
       expect(sql).toMatch(
         /FROM public\.loan_ledger AS `\w+_key__loan_ledger`\s*\n?LEFT JOIN public\.ind_budget AS `\w+_key__year_target`/i,
+      );
+    });
+
+    it('viaKeys path works on DM dialect (double-quoted keys back-join)', () => {
+      // Oracle 系（DmQuery）：双引号标识符 + WITH 形态下的 DISTINCT keys 回连
+      const query = new DmQuery(
+        { joinGraph, cubeEvaluator, compiler },
+        {
+          measures: ['loan_ledger.qmdkye', 'year_target.qmdkyendrw'],
+          timeDimensions: [{ dimension: 'year_target.data_dt', granularity: 'month' }],
+          timezone: 'UTC',
+        },
+      );
+
+      const [sql] = query.buildSqlAndParams();
+
+      // Oracle 系形状：表别名无 AS（`"public"."loan_ledger"  main__loan_ledger`），
+      // keys 列带双引号、表别名侧裸列
+      expect(sql).toMatch(
+        /\)\s+"keys"\s*\n?LEFT JOIN "public"\."loan_ledger"\s+main__loan_ledger ON "keys"\."loan_ledger__id" = main__loan_ledger\.(id|"id")/i,
+      );
+      // 分组键经 keys 子查询 DISTINCT 去重（TRUNC 月桶），外模型 join 仅在 keys 内部
+      expect(sql).toMatch(
+        /SELECT DISTINCT[\s\S]{0,400}main__year_target\.data_dt[\s\S]*?\)\s+"keys"/i,
+      );
+      // multiplied 桶 keys 以 main 桶 cube（loan_ledger）为根（NULL 分组行保留）
+      expect(sql).toMatch(
+        /FROM "public"\."loan_ledger"\s+\w+_key__loan_ledger\s*\n?LEFT JOIN "public"\."ind_budget"\s+\w+_key__year_target/i,
+      );
+    });
+
+    it('viaKeys path works on GBase dialect (backticked keys back-join)', () => {
+      // GBase（MySQL 系）：反引号形态下的 DISTINCT keys 回连
+      const query = new GBaseQuery(
+        { joinGraph, cubeEvaluator, compiler },
+        {
+          measures: ['loan_ledger.qmdkye', 'year_target.qmdkyendrw'],
+          timeDimensions: [{ dimension: 'year_target.data_dt', granularity: 'month' }],
+          timezone: 'UTC',
+        },
+      );
+
+      const [sql] = query.buildSqlAndParams();
+
+      expect(sql).toMatch(
+        /AS `keys`\s*\n?LEFT JOIN public\.loan_ledger AS `main__loan_ledger` ON `keys`\.`loan_ledger__id` = `main__loan_ledger`\.`?id`?/i,
+      );
+      expect(sql).toMatch(
+        /SELECT DISTINCT[\s\S]{0,400}`main__year_target`\.(data_dt|`data_dt`)[\s\S]*?\) AS `keys`/i,
       );
     });
 

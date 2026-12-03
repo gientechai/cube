@@ -216,7 +216,8 @@ export class JoinGraph implements CompilerInterface {
     return cubePath;
   }
 
-  protected buildJoinTreeForRoot(root: JoinHint, cubesToJoin: JoinHints): JoinTree | null {
+  // public：BaseQuery.keysJoinTree 需要跨类指定 join 根（keys 驱动表不随 members 顺序翻转）
+  buildJoinTreeForRoot(root: JoinHint, cubesToJoin: JoinHints): JoinTree | null {
     const self = this;
 
     const { graph } = this;
