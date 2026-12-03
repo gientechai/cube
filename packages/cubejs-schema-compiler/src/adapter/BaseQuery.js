@@ -3214,10 +3214,7 @@ export class BaseQuery {
       }
       const root = rootCube && keyCubes.indexOf(rootCube) === -1 ? rootCube : keyCubes[0];
       const restCubes = this.collectCubeNames().filter((c) => c !== root);
-      const tree = this.joinGraph.buildJoinTreeForRoot
-        ? this.joinGraph.buildJoinTreeForRoot(root, restCubes)
-        : this.joinGraph.buildJoin([root].concat(restCubes));
-      return tree || this.join;
+      return this.joinGraph.buildJoinTreeForRoot(root, restCubes) || this.join;
     } catch (e) {
       return this.join;
     }
