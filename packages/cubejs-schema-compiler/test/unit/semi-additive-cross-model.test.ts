@@ -60,6 +60,11 @@ describe('semi-additive cross-model support', () => {
             sql: 'target_bal',
             nonAdditiveDimension: { name: 'lcpf', windowChoice: 'avg' },
           },
+          num_metric: {
+            type: 'number',
+            sql: 'num_col',
+            filters: [{ sql: \`\${CUBE}.org_id = 'O1'\` }],
+          },
         },
       }),
 
@@ -176,6 +181,21 @@ describe('semi-additive cross-model support', () => {
       expect(sql).toMatch(/OVER \(PARTITION BY date_trunc\('month', "_cube_a__data_dt_for_ordering"\)\)/i);
       expect(sql).toMatch(/OVER \(PARTITION BY "cube_a__data_dt_month"\)/i);
     });
+
+    it('same-bucket non-whitelisted measure type (number) trips the base-table leak guard with UserError', () => {
+      // 回归护栏：number 等非聚合类型不在 _measure_base 直渲白名单（NON_SEMI_AGG_TYPES），
+      // 落回原渲染路径后会在 CTE 化聚合层引用 base 表别名（越层）。守卫必须编译期大声报错，
+      // 而不是静默生成 PG「丢失FROM子句项」的非法 SQL。
+      const query = new PostgresQuery(
+        { joinGraph, cubeEvaluator, compiler },
+        {
+          measures: ['cube_a.bal_a', 'cube_b.num_metric'],
+          timezone: 'UTC',
+        },
+      );
+
+      expect(() => query.buildSqlAndParams()).toThrow(/references the base table/i);
+    });
   });
 
   describe('N:1 split-bucket cross-model semi-additive measures & measureFilter isolation', () => {
@@ -203,6 +223,12 @@ describe('semi-additive cross-model support', () => {
             type: 'sum',
             sql: 'nj_revenue',
             filters: [{ sql: \`\${CUBE}.org_id = '20020000'\` }],
+            nonAdditiveDimension: { name: 'data_dt', windowChoice: 'max' },
+          },
+          nj_revenue2: {
+            type: 'sum',
+            sql: 'nj_revenue',
+            filters: [{ sql: \`\${CUBE}.org_id = '30030000'\` }],
             nonAdditiveDimension: { name: 'data_dt', windowChoice: 'max' },
           },
         },
@@ -436,6 +462,41 @@ describe('semi-additive cross-model support', () => {
       expect(baseDataMatches[1]).not.toMatch(/"plan_target_key__loan_detail"\.data_dt/i);
     });
 
+    it('3-leaf OR measureFilter prunes the foreign leaf and keeps a prototype-preserving 2-leaf group in q_0', () => {
+      // 回归（OCR 审查盲区）：OR 组 3 叶中 1 叶属于被裁剪 cube 时，剩余 2 叶走
+      // 部分裁剪分支（kept.length > 1）。该分支必须保留 BaseGroupFilter 原型
+      // （filterToWhere/conditionSql），否则 baseWhere 渲染时 TypeError；
+      // 且外模型叶交给拥有对应表的 q_1 keys 桶应用。
+      const query = new PostgresQuery(
+        { joinGraph, cubeEvaluator, compiler },
+        {
+          measures: ['loan_detail.nj_revenue', 'plan_target.nj_revenue_ndrw_period'],
+          dimensions: ['loan_detail.org_id'],
+          filters: [{
+            or: [
+              { member: 'loan_detail.nj_revenue', operator: 'measureFilter' },
+              { member: 'loan_detail.nj_revenue2', operator: 'measureFilter' },
+              { member: 'plan_target.nj_revenue_ndrw_period', operator: 'measureFilter' },
+            ],
+          }],
+          timezone: 'UTC',
+        },
+      );
+
+      const [sql] = query.buildSqlAndParams();
+
+      // q_0：两个 loan 叶保留为可渲染的 OR 组（原型保留 → 渲染成功而非 TypeError）
+      expect(sql).toMatch(
+        /"main__loan_detail"\.org_id = '20020000'\)\) OR \(\("main__loan_detail"\.org_id = '30030000'/i,
+      );
+      // q_0 不含 plan 叶（裁剪交给 q_1）
+      expect(sql).not.toMatch(/"main__plan_target"/i);
+      // q_1 keys+fact 桶含两表 cube，保留完整 OR（含 plan 叶）
+      expect(sql).toMatch(
+        /"plan_target_key__loan_detail"\.org_id = '20020000'[\s\S]*OR[\s\S]*"plan_target_key__plan_target"\.org_id = '20020000'/i,
+      );
+    });
+
     it('same-bucket semi-with-filter × non-semi-with-filter aggregates over projected base (no key alias leak)', () => {
       // 回归：同一 keys+fact 桶内「时点+filter」×「非时点+filter」共存时，桶被半可加 CTE 化，
       // 非时点成员的 filter 谓词曾泄漏到聚合层引用 keys 内层别名（*__key__*）→ 丢失FROM子句项。
@@ -594,6 +655,36 @@ describe('semi-additive cross-model support', () => {
       // 未匹配预算的 NULL 分组行得以保留
       expect(sql).toMatch(
         /FROM public\.loan_ledger AS "\w+_key__loan_ledger"\s*\n?LEFT JOIN public\.ind_budget AS "\w+_key__year_target"/i,
+      );
+    });
+
+    it('viaKeys path works on MySQL dialect (backticked DISTINCT keys, no foreign join in base_data)', () => {
+      // 回归（OCR 审查盲区）：DISTINCT keys 形态此前仅 Postgres 断言；
+      // MySQL 的反引号别名与 keys 子查询回连形状需独立锁定。
+      const query = new MysqlQuery(
+        { joinGraph, cubeEvaluator, compiler },
+        {
+          measures: ['loan_ledger.qmdkye', 'year_target.qmdkyendrw'],
+          timeDimensions: [{ dimension: 'year_target.data_dt', granularity: 'month' }],
+          timezone: 'UTC',
+        },
+      );
+
+      const [sql] = query.buildSqlAndParams();
+
+      // q_0 base_data = (SELECT DISTINCT 分组键, loan.pk) AS `keys` LEFT JOIN loan（仅按 PK 回连；
+      //   MySQL 的 ON 尾列 `id` 不带反引号）
+      expect(sql).toMatch(
+        /AS `keys`\s*\n?LEFT JOIN public\.loan_ledger AS `main__loan_ledger` ON `keys`\.`loan_ledger__id` = `main__loan_ledger`\.`?id`?/i,
+      );
+      // 分组键经 keys 子查询 DISTINCT 去重：外模型表（ind_budget，别名 main__year_target）
+      // 的 join 只出现在 keys 子查询内部（SELECT DISTINCT … ) AS `keys` 之前）
+      expect(sql).toMatch(
+        /SELECT DISTINCT[\s\S]{0,400}`main__year_target`\.(data_dt|`data_dt`)[\s\S]*?\) AS `keys`/i,
+      );
+      // multiplied 桶 keys 以 main 桶 cube（loan_ledger）为根（NULL 分组行保留）
+      expect(sql).toMatch(
+        /FROM public\.loan_ledger AS `\w+_key__loan_ledger`\s*\n?LEFT JOIN public\.ind_budget AS `\w+_key__year_target`/i,
       );
     });
 
