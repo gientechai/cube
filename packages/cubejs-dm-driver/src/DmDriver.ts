@@ -19,8 +19,9 @@ import dmdb from "dmdb";
 import { Transform } from "stream";
 
 /**
- * 将单行中的日期/类日期对象转为可 JSON 序列化的字符串，避免 API 返回 [object Object] 或 {}。
- * dmdb 可能返回：1) 全局 fetchAsString 未生效时的 Date/Timestamp；2) 内部数组 [y,m,d,...]；3) 其它不可序列化对象。
+ * 将单行中的日期、二进制、LOB 等非原始值转为可 JSON 序列化的字符串，避免 API 返回 [object Object] 或 {}。
+ * dmdb 可能返回：1) Date/Timestamp；2) Buffer（BINARY/VARBINARY/BLOB）；3) Lob（CLOB/BLOB）；
+ * 4) 内部日期数组 [y,m,d,...]。
  */
 function normalizeRow<T extends Record<string, unknown>>(row: T): T {
   const out = { ...row } as T;
@@ -53,16 +54,57 @@ function normalizeValue(v: unknown): string | undefined {
       // ignore
     }
   }
-  // 普通对象：JSON 序列化为 {} 或不可序列化时转为字符串
+  // 二进制类型（BINARY/VARBINARY/BLOB）统一转为十六进制字符串，
+  // 与 dmdb fetchAsString: BUFFER 的字符串表示保持一致。
+  if (Buffer.isBuffer(v)) {
+    return v.toString("hex");
+  }
+  // dmdb Lob 兜底：正常情况下 fetchAsString/fetchAsBuffer 已在转换层处理 CLOB/BLOB，
+  // 若仍拿到 Lob（Duplex，带 getData 方法），从 iLob.data / data 中取出大字段内容。
+  if (
+    typeof v === "object" &&
+    v !== null &&
+    typeof (v as { getData?: () => Promise<string | Buffer> }).getData === "function"
+  ) {
+    const lob = v as { data?: unknown; iLob?: { data?: unknown } };
+    const lobData = lob.iLob?.data ?? lob.data;
+    if (typeof lobData === "string") return lobData;
+    if (Buffer.isBuffer(lobData)) return lobData.toString("hex");
+  }
+  // 普通对象：序列化结果为 {}（空 JSON 对象等）时返回 JSON 文本，避免变成 "[object Object]"
   if (typeof v === "object" && !Array.isArray(v) && !Buffer.isBuffer(v)) {
     try {
       const s = JSON.stringify(v);
-      if (s === "{}") return String(v);
+      if (s === "{}") return s;
     } catch {
       return String(v);
     }
   }
   return undefined;
+}
+
+/**
+ * 向 dmdb 的全局类型选项（fetchAsString / fetchAsBuffer）追加类型，
+ * 保留使用方已经设置的值。
+ */
+function mergeDmdbGlobalTypes(
+  dmDb: Record<string, unknown>,
+  option: "fetchAsString" | "fetchAsBuffer",
+  types: Array<number | undefined>
+): void {
+  const current = dmDb[option];
+  let merged: number[] = [];
+  if (Array.isArray(current)) {
+    merged = [...(current as number[])];
+  } else if (current != null) {
+    merged = [current as number];
+  }
+  for (const type of types) {
+    if (typeof type !== "undefined" && !merged.includes(type)) {
+      merged.push(type);
+    }
+  }
+  dmDb[option] = merged;
 }
 
 export type DmDriverConfiguration = {
@@ -122,7 +164,12 @@ const DmToGenericType: Record<string, GenericDataBaseType> = {
   varchar2: "text",
   nvarchar2: "text",
   clob: "text",
+  text: "text",
   blob: "string",
+  // 二进制列在结果集中已统一转为十六进制字符串
+  binary: "string",
+  varbinary: "string",
+  image: "string",
   date: "date",
   timestamp: "timestamp",
 };
@@ -220,20 +267,22 @@ export class DmDriver extends BaseDriver implements DriverInterface {
     // Use objects for rows by default to match other drivers.
     // eslint-disable-next-line no-param-reassign
     (dmdb as any).outFormat = (dmdb as any).OUT_FORMAT_OBJECT;
-    // DATE/TIMESTAMP 以字符串返回，避免 JSON 序列化时变成 {}（达梦文档：fetchAsString 将日期类型转为字符串）
+    // 大字段/二进制/日期统一返回可 JSON 序列化的值（达梦文档：fetchAsString 支持 DATE、NUMBER、BUFFER、CLOB；
+    // fetchAsBuffer 支持 BLOB）。默认行为会导致：
+    // - DATE/TIMESTAMP 返回 Date 对象，JSON 序列化得到 {}；
+    // - CLOB/TEXT 返回 dmdb.Lob（Duplex 流）对象，会被兜底成 "[object Object]"；
+    // - BINARY/VARBINARY 返回 Buffer，BLOB 返回 Lob，同样无法直接序列化。
     const dmDb = dmdb as any;
-    if (typeof dmDb.DATE !== 'undefined') {
-      dmDb.fetchAsString = dmDb.fetchAsString || [];
-      if (!Array.isArray(dmDb.fetchAsString)) {
-        dmDb.fetchAsString = [dmDb.fetchAsString];
-      }
-      if (!dmDb.fetchAsString.includes(dmDb.DATE)) {
-        dmDb.fetchAsString = [...dmDb.fetchAsString, dmDb.DATE];
-      }
-      if (typeof dmDb.TIMESTAMP !== 'undefined' && !dmDb.fetchAsString.includes(dmDb.TIMESTAMP)) {
-        dmDb.fetchAsString = [...dmDb.fetchAsString, dmDb.TIMESTAMP];
-      }
-    }
+    mergeDmdbGlobalTypes(dmDb, "fetchAsString", [
+      dmDb.DATE,
+      dmDb.TIMESTAMP,
+      dmDb.CLOB,
+      dmDb.BUFFER,
+    ]);
+    mergeDmdbGlobalTypes(dmDb, "fetchAsBuffer", [dmDb.BLOB]);
+    // JSON/JSONB 默认会被 dmdb 解析成 JS 对象（parseJson 默认 true），
+    // 上层取值/序列化时容易变成 "[object Object]"；这里改为返回原始 JSON 文本。
+    dmDb.parseJson = false;
   }
 
   private async getPool(): Promise<DmPool> {
